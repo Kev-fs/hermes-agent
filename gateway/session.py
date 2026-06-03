@@ -678,6 +678,10 @@ class SessionStore:
         self.sessions_dir = sessions_dir
         self.config = config
         self._entries: Dict[str, SessionEntry] = {}
+        # sessions.json is also read by companion UIs. Preserve records that
+        # are not gateway SessionEntry objects instead of dropping them on the
+        # next gateway save (for example Mission Control direct-chat rows).
+        self._passthrough_entries: Dict[str, Any] = {}
         self._loaded = False
         self._lock = threading.Lock()
         self._has_active_processes_fn = has_active_processes_fn
@@ -710,9 +714,11 @@ class SessionStore:
                     for key, entry_data in data.items():
                         try:
                             self._entries[key] = SessionEntry.from_dict(entry_data)
-                        except (ValueError, KeyError):
-                            # Skip entries with unknown/removed platform values
-                            continue
+                            self._passthrough_entries.pop(key, None)
+                        except (TypeError, ValueError, KeyError):
+                            # Preserve non-gateway rows written by companion UIs
+                            # instead of deleting them when the gateway saves.
+                            self._passthrough_entries[key] = entry_data
             except Exception as e:
                 print(f"[gateway] Warning: Failed to load sessions: {e}")
 
@@ -724,7 +730,31 @@ class SessionStore:
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         sessions_file = self.sessions_dir / "sessions.json"
 
-        data = {key: entry.to_dict() for key, entry in self._entries.items()}
+        current_passthrough: Dict[str, Any] = {}
+        if sessions_file.exists():
+            try:
+                with open(sessions_file, "r", encoding="utf-8") as f:
+                    current_data = json.load(f)
+                for key, value in current_data.items():
+                    if key in self._entries:
+                        continue
+                    try:
+                        SessionEntry.from_dict(value)
+                    except (TypeError, ValueError, KeyError):
+                        current_passthrough[key] = value
+            except Exception as e:
+                logger.debug("Could not merge passthrough sessions from disk: %s", e)
+
+        self._passthrough_entries.update(current_passthrough)
+        passthrough = {
+            key: value
+            for key, value in self._passthrough_entries.items()
+            if key not in self._entries
+        }
+        data = {
+            **passthrough,
+            **{key: entry.to_dict() for key, entry in self._entries.items()},
+        }
         fd, tmp_path = tempfile.mkstemp(
             dir=str(self.sessions_dir), suffix=".tmp", prefix=".sessions_"
         )
