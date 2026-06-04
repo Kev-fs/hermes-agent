@@ -25,6 +25,16 @@ import { getUiState } from './uiStore.js'
 const PASTE_SNIP_MAX_COUNT = 32
 const PASTE_SNIP_MAX_TOTAL_BYTES = 4 * 1024 * 1024
 
+type HotkeyPasteResult = null | { cursor: number; value: string }
+
+type HotkeyPasteOptions = {
+  attachClipboardImage: (quiet?: boolean) => MaybePromise<boolean | void>
+  preferOsc52: boolean
+  readNativeText: () => Promise<null | string>
+  readOsc52Text: () => Promise<null | string>
+  resolveText: (text: string) => MaybePromise<HotkeyPasteResult>
+}
+
 const trimSnips = (snips: PasteSnippet[]): PasteSnippet[] => {
   let total = 0
   const out: PasteSnippet[] = []
@@ -95,6 +105,44 @@ export function looksLikeDroppedPath(text: string): boolean {
   }
 
   return false
+}
+
+export async function handleHotkeyPaste({
+  attachClipboardImage,
+  preferOsc52,
+  readNativeText,
+  readOsc52Text,
+  resolveText
+}: HotkeyPasteOptions): Promise<HotkeyPasteResult> {
+  const tryAttachImage = async () => {
+    try {
+      return (await attachClipboardImage(true)) === true
+    } catch {
+      return false
+    }
+  }
+
+  if (!preferOsc52 && (await tryAttachImage())) {
+    return null
+  }
+
+  const preferredText = preferOsc52 ? await readOsc52Text() : await readNativeText()
+
+  if (isUsableClipboardText(preferredText)) {
+    return resolveText(preferredText)
+  }
+
+  const fallbackText = preferOsc52 ? await readNativeText() : await readOsc52Text()
+
+  if (isUsableClipboardText(fallbackText)) {
+    return resolveText(fallbackText)
+  }
+
+  if (preferOsc52 && (await tryAttachImage())) {
+    return null
+  }
+
+  return null
 }
 
 export function useComposerState({
@@ -235,30 +283,12 @@ export function useComposerState({
       if (hotkey) {
         const preferOsc52 = isRemoteShellSession(process.env)
 
-        const readPreferredText = preferOsc52
-          ? readOsc52Clipboard(querier).then(async osc52Text => {
-              if (isUsableClipboardText(osc52Text)) {
-                return osc52Text
-              }
-
-              return readClipboardText()
-            })
-          : readClipboardText().then(async clipText => {
-              if (isUsableClipboardText(clipText)) {
-                return clipText
-              }
-
-              return readOsc52Clipboard(querier)
-            })
-
-        return readPreferredText.then(async preferredText => {
-          if (isUsableClipboardText(preferredText)) {
-            return handleResolvedPaste({ bracketed: false, cursor, text: preferredText, value })
-          }
-
-          void onClipboardPaste(false)
-
-          return null
+        return handleHotkeyPaste({
+          attachClipboardImage: onClipboardPaste,
+          preferOsc52,
+          readNativeText: () => readClipboardText(),
+          readOsc52Text: () => readOsc52Clipboard(querier),
+          resolveText: preferredText => handleResolvedPaste({ bracketed: false, cursor, text: preferredText, value })
         })
       }
 

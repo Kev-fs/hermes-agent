@@ -132,7 +132,7 @@ export function useMainApp(gw: GatewayClient) {
   const colsRef = useRef(cols)
   const scrollRef = useRef<null | ScrollBoxHandle>(null)
   const onEventRef = useRef<(ev: GatewayEvent) => void>(() => {})
-  const clipboardPasteRef = useRef<(quiet?: boolean) => Promise<void> | void>(() => {})
+  const clipboardPasteRef = useRef<(quiet?: boolean) => Promise<boolean | void> | boolean | void>(() => false)
   const submitRef = useRef<(value: string) => void>(() => {})
   const terminalHintsShownRef = useRef(new Set<string>())
   const historyItemsRef = useRef(historyItems)
@@ -510,22 +510,26 @@ export function useMainApp(gw: GatewayClient) {
   )
 
   const paste = useCallback(
-    (quiet = false) =>
-      rpc<ClipboardPasteResponse>('clipboard.paste', { session_id: getUiState().sid }).then(r => {
-        if (!r) {
-          return
-        }
+    async (quiet = false): Promise<boolean> => {
+      const r = await rpc<ClipboardPasteResponse>('clipboard.paste', { session_id: getUiState().sid })
 
-        if (r.attached) {
-          const meta = imageTokenMeta(r)
+      if (!r) {
+        return false
+      }
 
-          return sys(`📎 Image #${r.count} attached from clipboard${meta ? ` · ${meta}` : ''}`)
-        }
+      if (r.attached) {
+        const meta = imageTokenMeta(r)
 
-        if (!quiet) {
-          sys(r.message || 'No image found in clipboard')
-        }
-      }),
+        sys(`📎 Image #${r.count} attached from clipboard${meta ? ` · ${meta}` : ''}`)
+        return true
+      }
+
+      if (!quiet) {
+        sys(r.message || 'No image found in clipboard')
+      }
+
+      return false
+    },
     [rpc, sys]
   )
 

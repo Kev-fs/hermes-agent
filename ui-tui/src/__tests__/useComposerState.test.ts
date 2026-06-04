@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
-import { looksLikeDroppedPath } from '../app/useComposerState.js'
+import { handleHotkeyPaste, looksLikeDroppedPath } from '../app/useComposerState.js'
 
 describe('looksLikeDroppedPath', () => {
   it('recognizes macOS screenshot temp paths and file URIs', () => {
@@ -55,5 +55,46 @@ describe('looksLikeDroppedPath', () => {
     expect(looksLikeDroppedPath('/usr/bin/test')).toBe(true)
     expect(looksLikeDroppedPath('/tmp/file.txt')).toBe(true)
     expect(looksLikeDroppedPath('/etc/hosts')).toBe(true) // has second /
+  })
+})
+
+describe('handleHotkeyPaste', () => {
+  it('attaches a local clipboard image before falling back to clipboard text', async () => {
+    const attachClipboardImage = vi.fn().mockResolvedValue(true)
+    const readNativeText = vi.fn().mockResolvedValue('caption from image source')
+    const readOsc52Text = vi.fn().mockResolvedValue(null)
+    const resolveText = vi.fn()
+
+    const result = await handleHotkeyPaste({
+      attachClipboardImage,
+      preferOsc52: false,
+      readNativeText,
+      readOsc52Text,
+      resolveText
+    })
+
+    expect(result).toBeNull()
+    expect(attachClipboardImage).toHaveBeenCalledWith(true)
+    expect(readNativeText).not.toHaveBeenCalled()
+    expect(resolveText).not.toHaveBeenCalled()
+  })
+
+  it('keeps remote OSC52 text precedence before trying local clipboard image', async () => {
+    const attachClipboardImage = vi.fn().mockResolvedValue(true)
+    const readNativeText = vi.fn().mockResolvedValue(null)
+    const readOsc52Text = vi.fn().mockResolvedValue('remote text')
+    const resolveText = vi.fn().mockResolvedValue({ cursor: 11, value: 'remote text' })
+
+    const result = await handleHotkeyPaste({
+      attachClipboardImage,
+      preferOsc52: true,
+      readNativeText,
+      readOsc52Text,
+      resolveText
+    })
+
+    expect(result).toEqual({ cursor: 11, value: 'remote text' })
+    expect(readOsc52Text).toHaveBeenCalledTimes(1)
+    expect(attachClipboardImage).not.toHaveBeenCalled()
   })
 })

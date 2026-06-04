@@ -176,7 +176,7 @@ export interface ComposerState {
 
 export interface UseComposerStateOptions {
   gw: GatewayClient
-  onClipboardPaste: (quiet?: boolean) => Promise<void> | void
+  onClipboardPaste: (quiet?: boolean) => Promise<boolean | void> | boolean | void
   onImageAttached?: (info: ImageAttachResponse) => void
   submitRef: MutableRefObject<(value: string) => void>
 }
@@ -266,7 +266,7 @@ export interface SlashHandlerContext {
   composer: {
     enqueue: (text: string) => void
     hasSelection: boolean
-    paste: (quiet?: boolean) => void
+    paste: (quiet?: boolean) => Promise<boolean | void> | boolean | void
     queueRef: MutableRefObject<string[]>
     selection: SelectionApi
     setInput: StateSetter<string>
