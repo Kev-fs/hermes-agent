@@ -134,11 +134,20 @@ def _coerce_mode(raw: Any) -> str:
     return "auto"
 
 
-def _explicit_aux_vision_override(cfg: Optional[Dict[str, Any]]) -> bool:
+def _explicit_aux_vision_override(
+    cfg: Optional[Dict[str, Any]],
+    main_provider: str = "",
+    main_model: str = "",
+) -> bool:
     """True when the user configured a specific auxiliary vision backend.
 
     An explicit override means the user *wants* the text pipeline (they're
     paying for a dedicated vision model), so we don't silently bypass it.
+
+    Exception: setup/migration can mirror the main provider/model into
+    ``auxiliary.vision``. That is not a dedicated vision backend. Treat it as
+    non-explicit so vision-capable main models still receive pasted chat images
+    natively instead of routing through the auxiliary text path.
     """
     if not isinstance(cfg, dict):
         return False
@@ -149,12 +158,23 @@ def _explicit_aux_vision_override(cfg: Optional[Dict[str, Any]]) -> bool:
     if not isinstance(vision, dict):
         return False
 
-    provider = str(vision.get("provider") or "").strip().lower()
-    model = str(vision.get("model") or "").strip()
+    aux_provider = str(vision.get("provider") or "").strip().lower()
+    aux_model = str(vision.get("model") or "").strip()
     base_url = str(vision.get("base_url") or "").strip()
 
+    normalized_main_provider = str(main_provider or "").strip().lower()
+    normalized_main_model = str(main_model or "").strip()
+
     # "auto" / "" / blank = not explicit
-    if provider in {"", "auto"} and not model and not base_url:
+    if aux_provider in {"", "auto"} and not aux_model and not base_url:
+        return False
+
+    if (
+        aux_provider
+        and normalized_main_provider
+        and aux_provider == normalized_main_provider
+        and (not aux_model or aux_model == normalized_main_model)
+    ):
         return False
     return True
 
@@ -175,6 +195,11 @@ def _lookup_supports_vision(
         return override
     if not provider or not model:
         return None
+
+    normalized_provider = provider.strip().lower()
+    normalized_model = model.strip().lower()
+    if normalized_provider == "openai-codex" and normalized_model.startswith("gpt-"):
+        return True
     try:
         from agent.models_dev import get_model_capabilities
         caps = get_model_capabilities(provider, model)
@@ -210,7 +235,7 @@ def decide_image_input_mode(
         return "text"
 
     # auto
-    if _explicit_aux_vision_override(cfg):
+    if _explicit_aux_vision_override(cfg, main_provider=provider, main_model=model):
         return "text"
 
     supports = _lookup_supports_vision(provider, model, cfg)

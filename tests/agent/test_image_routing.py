@@ -68,6 +68,28 @@ class TestExplicitAuxVisionOverride:
         cfg = {"auxiliary": {"vision": {"provider": "auto", "base_url": "http://localhost:11434"}}}
         assert _explicit_aux_vision_override(cfg) is True
 
+    def test_mirrored_main_provider_model_is_not_explicit(self):
+        cfg = {"auxiliary": {"vision": {"provider": "openai-codex", "model": "gpt-5.5"}}}
+        assert (
+            _explicit_aux_vision_override(
+                cfg,
+                main_provider="openai-codex",
+                main_model="gpt-5.5",
+            )
+            is False
+        )
+
+    def test_different_aux_provider_still_explicit(self):
+        cfg = {"auxiliary": {"vision": {"provider": "openrouter", "model": "google/gemini-2.5-flash"}}}
+        assert (
+            _explicit_aux_vision_override(
+                cfg,
+                main_provider="openai-codex",
+                main_model="gpt-5.5",
+            )
+            is True
+        )
+
 
 # ─── decide_image_input_mode ─────────────────────────────────────────────────
 
@@ -102,6 +124,11 @@ class TestDecideImageInputMode:
         cfg = {"auxiliary": {"vision": {"provider": "openrouter", "model": "google/gemini-2.5-flash"}}}
         with patch("agent.image_routing._lookup_supports_vision", return_value=True):
             assert decide_image_input_mode("anthropic", "claude-sonnet-4", cfg) == "text"
+
+    def test_auto_ignores_aux_config_when_it_mirrors_main_model(self):
+        """A copied main provider/model in auxiliary.vision is not a dedicated backend."""
+        cfg = {"auxiliary": {"vision": {"provider": "openai-codex", "model": "gpt-5.5"}}}
+        assert decide_image_input_mode("openai-codex", "gpt-5.5", cfg) == "native"
 
     def test_none_config_is_auto(self):
         with patch("agent.image_routing._lookup_supports_vision", return_value=True):
@@ -255,6 +282,13 @@ class TestLookupSupportsVisionOverride:
         # Caller didn't pass cfg at all — old call sites must still work.
         with patch("agent.models_dev.get_model_capabilities", return_value=None):
             assert _lookup_supports_vision("openrouter", "x", None) is None
+
+    def test_openai_codex_gpt_models_are_vision_capable(self):
+        # ChatGPT/Codex GPT models accept native image parts even when models.dev
+        # does not have provider metadata for the OAuth-backed provider.
+        with patch("agent.models_dev.get_model_capabilities") as mock_caps:
+            assert _lookup_supports_vision("openai-codex", "gpt-5.5", {}) is True
+            mock_caps.assert_not_called()
 
 
 # ─── decide_image_input_mode with auto + override ────────────────────────────
