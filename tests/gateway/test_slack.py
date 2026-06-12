@@ -1971,6 +1971,104 @@ class TestReactions:
         """SLACK_REACTIONS defaults to true (matches existing behavior)."""
         assert adapter._reactions_enabled() is True
 
+    @pytest.mark.asyncio
+    async def test_plankton_reaction_fetches_and_routes_reacted_message(self, adapter):
+        """A :plankton: reaction should route the reacted-to message."""
+        adapter._app.client.conversations_history = AsyncMock(return_value={
+            "messages": [{
+                "type": "message",
+                "user": "U_ORIGINAL",
+                "text": "Please inspect this",
+                "ts": "1710000000.000100",
+            }]
+        })
+        adapter._app.client.conversations_replies = AsyncMock(return_value={"messages": []})
+        adapter._app.client.users_info = AsyncMock(return_value={
+            "user": {"profile": {"display_name": "Kevin"}}
+        })
+
+        await adapter._handle_slack_reaction_added({
+            "type": "reaction_added",
+            "user": "U_REACTOR",
+            "reaction": "plankton",
+            "item": {
+                "type": "message",
+                "channel": "C123",
+                "ts": "1710000000.000100",
+            },
+            "event_ts": "1710000001.000200",
+            "team": "T_TEAM",
+        })
+
+        adapter._app.client.conversations_history.assert_awaited_once_with(
+            channel="C123",
+            latest="1710000000.000100",
+            inclusive=True,
+            limit=1,
+        )
+        adapter.handle_message.assert_awaited_once()
+        msg_event = adapter.handle_message.await_args.args[0]
+        assert msg_event.text.startswith(
+            "[Slack :plankton: reaction trigger on a message from <@U_ORIGINAL>]"
+        )
+        assert "Please inspect this" in msg_event.text
+        assert msg_event.source.user_id == "U_REACTOR"
+        assert msg_event.source.chat_id == "C123"
+        assert msg_event.source.thread_id == "1710000000.000100"
+        assert msg_event.message_id == "1710000001.000200"
+
+    @pytest.mark.asyncio
+    async def test_non_trigger_reaction_is_ignored(self, adapter):
+        """Only configured trigger reactions should route messages."""
+        adapter._app.client.conversations_history = AsyncMock()
+
+        await adapter._handle_slack_reaction_added({
+            "type": "reaction_added",
+            "user": "U_REACTOR",
+            "reaction": "thumbsup",
+            "item": {
+                "type": "message",
+                "channel": "C123",
+                "ts": "1710000000.000100",
+            },
+            "event_ts": "1710000001.000200",
+        })
+
+        adapter._app.client.conversations_history.assert_not_called()
+        adapter.handle_message.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_duplicate_reaction_event_is_ignored(self, adapter):
+        """Socket Mode redelivery should not process the same reaction twice."""
+        adapter._app.client.conversations_history = AsyncMock(return_value={
+            "messages": [{
+                "type": "message",
+                "user": "U_ORIGINAL",
+                "text": "Please inspect this",
+                "ts": "1710000000.000100",
+            }]
+        })
+        adapter._app.client.conversations_replies = AsyncMock(return_value={"messages": []})
+        adapter._app.client.users_info = AsyncMock(return_value={
+            "user": {"profile": {"display_name": "Kevin"}}
+        })
+        event = {
+            "type": "reaction_added",
+            "user": "U_REACTOR",
+            "reaction": "plankton",
+            "item": {
+                "type": "message",
+                "channel": "C123",
+                "ts": "1710000000.000100",
+            },
+            "event_ts": "1710000001.000200",
+        }
+
+        await adapter._handle_slack_reaction_added(event)
+        await adapter._handle_slack_reaction_added(event)
+
+        adapter.handle_message.assert_awaited_once()
+
 
 # ---------------------------------------------------------------------------
 # TestThreadReplyHandling

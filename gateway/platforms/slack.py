@@ -340,6 +340,12 @@ class SlackAdapter(BasePlatformAdapter):
         self._THREAD_CACHE_TTL = 60.0
         # Track message IDs that should get reaction lifecycle (DMs / @mentions).
         self._reacting_message_ids: set = set()
+        # Track inbound reaction_added events we have already processed.  The
+        # normal message deduper keys on message ts, which we cannot reuse for
+        # reactions because the original message may already have been seen and
+        # ignored before the reaction arrived.
+        self._processed_reaction_events: set = set()
+        self._PROCESSED_REACTIONS_MAX = 5000
         # Track active assistant thread status indicators so stop_typing can
         # clear them (chat_id → thread_ts).
         self._active_status_threads: Dict[str, str] = {}
@@ -606,6 +612,14 @@ class SlackAdapter(BasePlatformAdapter):
             @self._app.event("app_mention")
             async def handle_app_mention(event, say):
                 await self._handle_slack_message(event)
+
+            # Emoji reactions are their own Slack event type.  They do not
+            # flow through the normal ``message``/``app_mention`` handlers, so
+            # a configured trigger reaction (default: :plankton:) must fetch
+            # the reacted-to message and route that message explicitly.
+            @self._app.event("reaction_added")
+            async def handle_reaction_added(event, say):
+                await self._handle_slack_reaction_added(event)
 
             # File lifecycle events can arrive around snippet uploads even when
             # the actual user message is what we care about. Ack them so Slack
@@ -1764,6 +1778,129 @@ class SlackAdapter(BasePlatformAdapter):
         self._cache_assistant_thread_metadata(metadata)
         self._seed_assistant_thread_session(metadata)
 
+    def _slack_trigger_reactions(self) -> set[str]:
+        """Return reaction names that should route the reacted-to message."""
+        raw = self.config.extra.get("trigger_reactions") or os.getenv(
+            "SLACK_TRIGGER_REACTIONS",
+            "plankton",
+        )
+        if isinstance(raw, str):
+            parts = re.split(r"[,\s]+", raw)
+        elif isinstance(raw, (list, tuple, set)):
+            parts = [str(p) for p in raw]
+        else:
+            parts = []
+        return {p.strip().strip(":") for p in parts if p and p.strip().strip(":")}
+
+    async def _fetch_slack_message_by_ts(
+        self,
+        *,
+        channel_id: str,
+        message_ts: str,
+        team_id: str = "",
+    ) -> Optional[dict]:
+        """Fetch a single Slack message by channel/timestamp."""
+        if team_id and channel_id:
+            self._channel_team[channel_id] = team_id
+        client = self._get_client(channel_id)
+        result = await client.conversations_history(
+            channel=channel_id,
+            latest=message_ts,
+            inclusive=True,
+            limit=1,
+        )
+        messages = result.get("messages", []) if hasattr(result, "get") else []
+        if not messages:
+            return None
+        message = dict(messages[0])
+        if str(message.get("ts", "")) != str(message_ts):
+            return None
+        return message
+
+    async def _handle_slack_reaction_added(self, event: dict) -> None:
+        """Handle trigger emoji reactions by routing the reacted-to message."""
+        reaction = str(event.get("reaction", "")).strip().strip(":")
+        if reaction not in self._slack_trigger_reactions():
+            return
+
+        item = event.get("item") or {}
+        if item.get("type") != "message":
+            return
+
+        channel_id = item.get("channel") or event.get("item_channel") or ""
+        message_ts = item.get("ts") or event.get("item_ts") or ""
+        if not channel_id or not message_ts:
+            return
+
+        event_key = (
+            event.get("event_ts")
+            or f"{event.get('user', '')}:{channel_id}:{message_ts}:{reaction}"
+        )
+        if event_key in self._processed_reaction_events:
+            return
+        self._processed_reaction_events.add(event_key)
+        if len(self._processed_reaction_events) > self._PROCESSED_REACTIONS_MAX:
+            excess = len(self._processed_reaction_events) - self._PROCESSED_REACTIONS_MAX // 2
+            for old_key in list(self._processed_reaction_events)[:excess]:
+                self._processed_reaction_events.discard(old_key)
+
+        team_id = event.get("team") or event.get("team_id") or ""
+        try:
+            message = await self._fetch_slack_message_by_ts(
+                channel_id=channel_id,
+                message_ts=message_ts,
+                team_id=team_id,
+            )
+        except Exception as exc:  # pragma: no cover - defensive logging
+            logger.warning(
+                "[Slack] Failed to fetch message for :%s: reaction in %s at %s: %s",
+                reaction,
+                channel_id,
+                message_ts,
+                exc,
+                exc_info=True,
+            )
+            return
+        if not message:
+            logger.warning(
+                "[Slack] No message found for :%s: reaction in %s at %s",
+                reaction,
+                channel_id,
+                message_ts,
+            )
+            return
+
+        # Route as the reactor, not necessarily the original author.  The
+        # allowlist/auth layer should evaluate the person who requested agent
+        # attention, while the text still preserves the reacted-to content.
+        reactor_user = event.get("user") or message.get("user", "")
+        original_user = message.get("user", "")
+        original_text = (message.get("text") or "").strip()
+        prefix = f"[Slack :{reaction}: reaction trigger"
+        if original_user:
+            prefix += f" on a message from <@{original_user}>"
+        prefix += "]"
+
+        synthetic = dict(message)
+        synthetic.update(
+            {
+                "channel": channel_id,
+                "team": team_id or message.get("team", ""),
+                "user": reactor_user,
+                "text": f"{prefix}\n{original_text}" if original_text else prefix,
+                "ts": event.get("event_ts") or f"{message_ts}-reaction-{reactor_user}-{reaction}",
+                "thread_ts": message.get("thread_ts") or message_ts,
+                "_hermes_force_process": True,
+                "_hermes_reaction_trigger": reaction,
+                "_hermes_reacted_message_ts": message_ts,
+                "_hermes_reacted_message_user": original_user,
+            }
+        )
+        if "channel_type" not in synthetic:
+            synthetic["channel_type"] = "im" if channel_id.startswith("D") else "channel"
+
+        await self._handle_slack_message(synthetic)
+
     async def _handle_slack_message(self, event: dict) -> None:
         """Handle an incoming Slack message event."""
         # Dedup: Slack Socket Mode can redeliver events after reconnects (#4777)
@@ -1975,7 +2112,7 @@ class SlackAdapter(BasePlatformAdapter):
                 pass  # Mention requirement disabled globally for Slack
             elif self._slack_strict_mention() and not is_mentioned:
                 return  # Strict mode: ignore until @-mentioned again
-            elif not is_mentioned:
+            elif not is_mentioned and not event.get("_hermes_force_process"):
                 reply_to_bot_thread = (
                     is_thread_reply and event_thread_ts in self._bot_message_ts
                 )
