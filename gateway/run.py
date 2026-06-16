@@ -16018,7 +16018,15 @@ class GatewayRunner:
         #   progress uses the triggering event message as the reply target
         # - Other platforms should use explicit source.thread_id only
         if source.platform == Platform.SLACK:
-            _progress_thread_id = source.thread_id or event_message_id
+            # Slack channel messages normally carry source.thread_id because the
+            # Slack adapter falls back to the message ts for channel replies.
+            # Do not force the event_message_id fallback for channel handoffs
+            # that intentionally requested a top-level response (for example
+            # :plankton: routing into #karen-train); otherwise status/progress
+            # bubbles appear in an unwanted thread under the synthetic event ts.
+            _progress_thread_id = source.thread_id or (
+                event_message_id if source.chat_type == "dm" else None
+            )
         else:
             _progress_thread_id = source.thread_id
         _progress_metadata = (

@@ -251,7 +251,7 @@ def _would_process(adapter, *, is_dm=False, channel_id=CHANNEL_ID,
         text = f"<@{bot_uid}> {text}"
     is_mentioned = bot_uid and f"<@{bot_uid}>" in text
 
-    if not is_dm and bot_uid:
+    if not is_dm:
         # allowed_channels check (whitelist — must pass before other gating)
         allowed = adapter._slack_allowed_channels()
         if allowed and channel_id not in allowed:
@@ -261,6 +261,10 @@ def _would_process(adapter, *, is_dm=False, channel_id=CHANNEL_ID,
             return True
         elif not adapter._slack_require_mention():
             return True
+        elif not bot_uid:
+            return False
+        elif adapter._slack_strict_mention() and not is_mentioned:
+            return False
         elif not is_mentioned:
             if thread_reply and active_session:
                 return True
@@ -321,29 +325,26 @@ def test_thread_reply_without_active_session_ignored():
     ) is False
 
 
-def test_bot_uid_none_processes_channel_message():
-    """When bot_uid is None (before auth_test), channel messages pass through.
+def test_bot_uid_none_ignores_channel_message_when_mention_required():
+    """When bot_uid is unavailable, require_mention must fail closed.
 
-    This preserves the old behavior: the gating block is skipped entirely
-    when bot_uid is falsy, so messages are not silently dropped during
-    startup or for new workspaces.
+    Previously the Slack adapter skipped mention gating when bot_uid was
+    missing, so a startup/auth race could let Karen answer a public channel
+    message that did not mention her.
     """
     adapter = _make_adapter(require_mention=True)
     adapter._bot_user_id = None
     adapter._team_bot_user_ids = {}
 
-    # With bot_uid=None, the `if not is_dm and bot_uid:` condition is False,
-    # so the gating block is skipped — message passes through.
-    bot_uid = adapter._team_bot_user_ids.get("T1", adapter._bot_user_id)
-    assert bot_uid is None
+    assert _would_process(adapter, text="hello everyone") is False
 
-    # Simulate: gating block not entered when bot_uid is falsy
-    is_dm = False
-    if not is_dm and bot_uid:
-        result = False  # would enter gating
-    else:
-        result = True  # gating skipped, message processed
-    assert result is True
+
+def test_bot_uid_none_processes_channel_message_when_mention_not_required():
+    adapter = _make_adapter(require_mention=False)
+    adapter._bot_user_id = None
+    adapter._team_bot_user_ids = {}
+
+    assert _would_process(adapter, text="hello everyone") is True
 
 
 # ---------------------------------------------------------------------------
